@@ -1,6 +1,8 @@
-"""MCP server exposing a small, policy-guarded Telegram surface over stdio."""
+"""MCP server exposing a small, policy-guarded Telegram surface over stdio or local streamable HTTP."""
 
-from collections.abc import AsyncIterator
+import argparse
+import ipaddress
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import Any
@@ -96,6 +98,44 @@ async def send_message(chat: str, text: str, reply_to: int | None = None) -> dic
         raise ToolError(str(exc)) from exc
 
 
-def main() -> None:
+def _is_loopback_host(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="telegrom-mcp", description="Policy-guarded Telegram MCP server")
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "streamable-http"),
+        default="stdio",
+        help="MCP transport (default: stdio)",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="Loopback bind host for streamable-http")
+    parser.add_argument("--port", type=int, default=8765, help="Bind port for streamable-http (default: 8765)")
+    parser.add_argument("--path", default="/mcp", help="Endpoint path for streamable-http (default: /mcp)")
+    args = parser.parse_args(argv)
+    if args.transport == "streamable-http":
+        if not _is_loopback_host(args.host):
+            raise SystemExit(
+                f"Refusing to bind streamable-http server to non-loopback host {args.host!r}; "
+                "use 127.0.0.1, ::1, or localhost"
+            )
+        if not 1 <= args.port <= 65535:
+            raise SystemExit("Port must be between 1 and 65535")
+        if not args.path.startswith("/"):
+            raise SystemExit("HTTP path must start with '/'")
+    return args
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = _parse_args(argv)
     load_settings()  # fail fast: clean error if TELEGRAM_API_ID/API_HASH are missing
-    mcp.run("stdio")
+    if args.transport == "stdio":
+        mcp.run("stdio")
+    else:
+        mcp.run("streamable-http", host=args.host, port=args.port, streamable_http_path=args.path)

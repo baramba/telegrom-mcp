@@ -162,6 +162,26 @@ After registering, restart your agent session.
 
 </details>
 
+### Multiple concurrent agent sessions (local HTTP mode)
+
+Telethon stores its session in a single SQLite file (`~/.config/telegrom-mcp/session.session`). Running two `stdio` instances at the same time fails with a locked-session error. To share one connection across multiple agent sessions (e.g., several `agy` terminals), run a single local `streamable-http` server (loopback hosts only):
+
+```bash
+telegrom-mcp --transport streamable-http --host 127.0.0.1 --port 8765
+```
+
+Then point your clients to `http://127.0.0.1:8765/mcp` (e.g., in `~/.gemini/config/mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "telegram": {
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
 Then check it works — ask your agent: *"What Telegram chats can you see?"*
 Sending is **disabled by default** (the send list starts empty) — that is normal and safe.
 
