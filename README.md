@@ -112,7 +112,7 @@ The config directory can be moved with the `TELEGROM_HOME` environment variable.
 ### 5. Register the server with your agent
 
 <details>
-<summary>Commands for Claude Code, Codex, Gemini, Copilot, and Cursor</summary>
+<summary>Commands for Claude Code, Codex, Gemini, Antigravity (agy), Copilot, and Cursor</summary>
 
 ```bash
 # Claude Code
@@ -129,6 +129,12 @@ codex mcp add telegram \
 gemini mcp add -s user telegram \
   -e TELEGRAM_API_ID="$TELEGRAM_API_ID" -e TELEGRAM_API_HASH="$TELEGRAM_API_HASH" \
   -- telegrom-mcp
+
+# Antigravity CLI (flags must come before the server name)
+agy mcp add \
+  --env TELEGRAM_API_ID="$TELEGRAM_API_ID" --env TELEGRAM_API_HASH="$TELEGRAM_API_HASH" \
+  telegram telegrom-mcp
+chmod 600 ~/.gemini/config/mcp_config.json
 
 # GitHub Copilot CLI (writes to ~/.copilot/mcp-config.json)
 copilot mcp add telegram \
@@ -192,11 +198,29 @@ Requests that are refused — by design, not by persuasion:
 - For extra safety keep `send.allow` tiny and leave your agent's per-call approval on for
   `send_message`.
 
+## Proxy
+
+If Telegram cannot be reached directly, `telegrom-mcp` and `telegrom-mcp-login` automatically read proxy settings from the environment (using the bundled `python-socks[asyncio]` dependency) in this precedence order:
+
+1. `TELEGRAM_PROXY` / `telegram_proxy`
+2. `ALL_PROXY` / `all_proxy`
+3. `HTTPS_PROXY` / `https_proxy`
+4. `HTTP_PROXY` / `http_proxy`
+
+Supported schemes: `http`, `socks4` / `socks4a`, `socks5` / `socks5h` (remote DNS is enabled). Both host and a non-zero port are required; optional credentials (`user:pass@`) are percent-decoded.
+
+```bash
+export TELEGRAM_PROXY="socks5://127.0.0.1:1080"   # or http://127.0.0.1:8080
+```
+
+If your MCP agent does not inherit shell proxy variables, pass `--env TELEGRAM_PROXY="$TELEGRAM_PROXY"` (or the relevant variable) when registering the server. Invalid proxy URLs fail fast with only the variable name — credentials are never echoed.
+
 ## Troubleshooting
 
 | Problem | Cause | Fix |
 |---|---|---|
 | `Environment variable TELEGRAM_API_ID is required` | Variables were exported in another terminal, or the agent started before you exported | Re-export in the terminal you start the agent from, re-register, restart the session |
+| `Connection to Telegram failed` / `TimeoutError` | Direct TCP connection to Telegram is blocked or timed out | Set `TELEGRAM_PROXY` (or `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`) and retry; see [Proxy](#proxy) |
 | `Not logged in` / `Telegram client is not ready` | One-time login not completed | Run `telegrom-mcp-login` yourself in a terminal |
 | `Chat not found or access denied` | Chat is in `deny`, or missing from `read.allow` / `send.allow` | Check `~/.config/telegrom-mcp/config.toml` |
 | `Send rate limit reached` | 10 messages/minute cap | Wait a minute and retry — do not try to bypass it |
