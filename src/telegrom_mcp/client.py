@@ -108,7 +108,8 @@ class GuardedTelegram:
         try:
             await self._client.connect()
         except sqlite3.OperationalError as exc:
-            if "locked" in str(exc).lower():
+            err_code = getattr(exc, "sqlite_errorcode", None)
+            if err_code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or "database is locked" in str(exc).lower():
                 raise SystemExit(
                     "Telegram session is already in use by another telegrom-mcp process. "
                     "Stop it, or run one shared server with --transport streamable-http."
