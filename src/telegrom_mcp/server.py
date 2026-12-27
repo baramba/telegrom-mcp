@@ -44,9 +44,35 @@ def _client() -> GuardedTelegram:
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
-async def list_chats(limit: int = 20) -> list[dict[str, Any]]:
-    """List recent chats visible under the access policy."""
-    return [asdict(c) for c in await _client().list_chats(limit)]
+async def list_chats(
+    limit: int = 20,
+    cursor: str | None = None,
+    chat_types: list[str] | None = None,
+    creator_only: bool = False,
+    search: str | None = None,
+    archived: bool | None = None,
+) -> dict[str, Any]:
+    """List chats visible under the access policy with metadata, filtering, and cursor pagination.
+
+    chat_types: optional subset of user, bot, group, supergroup, channel.
+    creator_only: return only chats and channels created by the current account.
+    search: optional case-insensitive substring match against chat name or username.
+    archived: True for archived only, False for main folder only, None for both.
+    cursor: opaque next_cursor from the previous page.
+    Returns {chats, has_more, next_cursor}.
+    """
+    try:
+        page = await _client().list_chats(
+            limit,
+            cursor=cursor,
+            chat_types=chat_types,
+            creator_only=creator_only,
+            search=search,
+            archived=archived,
+        )
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    return asdict(page)
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))

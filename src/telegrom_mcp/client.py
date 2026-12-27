@@ -1,16 +1,23 @@
 """Telethon wrapper that enforces the policy on every operation."""
 
+import secrets
 import time
-from collections import deque
+from collections import OrderedDict, deque
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from datetime import datetime
+from typing import Any, Literal, get_args
 
 from telethon import TelegramClient, utils
 from telethon.tl.custom import Dialog
-from telethon.tl.types import Message, User
+from telethon.tl.types import Channel, ChannelForbidden, InputPeerEmpty, Message, User
 
 from telegrom_mcp.config import Settings
 from telegrom_mcp.policy import ResolvedChat
+
+ChatType = Literal["user", "bot", "group", "supergroup", "channel"]
+_VALID_CHAT_TYPES: frozenset[str] = frozenset(get_args(ChatType))
+_MAX_CURSORS = 128
 
 
 class AccessDenied(Exception):
@@ -23,6 +30,27 @@ class ChatInfo:
     name: str
     username: str | None
     unread: int
+    type: ChatType
+    is_creator: bool
+    is_admin: bool
+    archived: bool
+
+
+@dataclass(frozen=True)
+class ChatPage:
+    chats: list[ChatInfo]
+    has_more: bool
+    next_cursor: str | None
+
+
+@dataclass(frozen=True)
+class _DialogCursor:
+    offset_date: datetime | None
+    offset_id: int
+    offset_peer: Any
+    ignore_pinned: bool
+    skip_ids: frozenset[int]
+    archived: bool | None
 
 
 @dataclass(frozen=True)
@@ -36,6 +64,25 @@ class MessageInfo:
 
 def _resolved(entity: Any) -> ResolvedChat:
     return ResolvedChat(utils.get_peer_id(entity), getattr(entity, "username", None))
+
+
+def _chat_type(entity: Any) -> ChatType:
+    if isinstance(entity, User):
+        return "bot" if entity.bot else "user"
+    if isinstance(entity, (Channel, ChannelForbidden)):
+        return "supergroup" if entity.megagroup else "channel"
+    return "group"
+
+
+def _normalize_chat_types(chat_types: Sequence[str] | None) -> frozenset[str] | None:
+    if not chat_types:
+        return None
+    normalized = frozenset(t.strip().lower() for t in chat_types)
+    invalid = sorted(normalized - _VALID_CHAT_TYPES)
+    if invalid:
+        allowed = ", ".join(sorted(_VALID_CHAT_TYPES))
+        raise ValueError(f"Unsupported chat type(s): {', '.join(invalid)}. Expected: {allowed}")
+    return normalized
 
 
 def _sender_name(entity: Any) -> str:
@@ -54,6 +101,7 @@ class GuardedTelegram:
             proxy=settings.proxy,
         )
         self._sent: deque[float] = deque()
+        self._cursors: OrderedDict[str, _DialogCursor] = OrderedDict()
 
     async def connect(self) -> None:
         await self._client.connect()
@@ -76,23 +124,147 @@ class GuardedTelegram:
         limit = self._s.max_message_chars
         return text if len(text) <= limit else text[:limit] + "…[truncated]"
 
-    async def list_chats(self, limit: int) -> list[ChatInfo]:
+    def _save_cursor(self, cursor: _DialogCursor) -> str:
+        token = secrets.token_urlsafe(12)
+        self._cursors[token] = cursor
+        while len(self._cursors) > _MAX_CURSORS:
+            self._cursors.popitem(last=False)
+        return token
+
+    async def list_chats(
+        self,
+        limit: int = 20,
+        *,
+        cursor: str | None = None,
+        chat_types: Sequence[str] | None = None,
+        creator_only: bool = False,
+        search: str | None = None,
+        archived: bool | None = None,
+    ) -> ChatPage:
+        allowed_types = _normalize_chat_types(chat_types)
+        search_norm = search.strip().lower() if search and search.strip() else None
         limit = max(1, min(limit, self._s.max_read_limit))
+        max_scan = max(1, self._s.max_scan_dialogs)
+
+        active = _DialogCursor(
+            offset_date=None,
+            offset_id=0,
+            offset_peer=InputPeerEmpty(),
+            ignore_pinned=False,
+            skip_ids=frozenset(),
+            archived=archived,
+        )
+        if cursor is not None:
+            saved = self._cursors.get(cursor)
+            if saved is None:
+                raise ValueError("Invalid or expired cursor")
+            if saved.archived != archived:
+                raise ValueError("Cursor does not match archived filter")
+            self._cursors.move_to_end(cursor)
+            active = saved
+
+        pinned_seen: set[int] = set(active.skip_ids) if not active.ignore_pinned else set()
+        seen_from_start: set[int] = set(active.skip_ids) if active.offset_date is None else set()
+        boundary_date: datetime | None = active.offset_date if active.ignore_pinned else None
+        boundary_ids: set[int] = set(active.skip_ids) if active.ignore_pinned else set()
+
         result: list[ChatInfo] = []
-        async for d in self._client.iter_dialogs():
+        last_dialog: Dialog | None = None
+        scanned = 0
+        has_more = False
+
+        async for d in self._client.iter_dialogs(
+            limit=max_scan + len(active.skip_ids) + 1,
+            offset_date=active.offset_date,
+            offset_id=active.offset_id,
+            offset_peer=active.offset_peer,
+            ignore_pinned=active.ignore_pinned,
+            ignore_migrated=True,
+            archived=archived,
+        ):
             dialog: Dialog = d
-            if self._s.policy.can_read(_resolved(dialog.entity)):
-                result.append(
-                    ChatInfo(
-                        dialog.id,
-                        dialog.name,
-                        getattr(dialog.entity, "username", None),
-                        dialog.unread_count,
-                    )
+            if dialog.id in active.skip_ids:
+                continue
+            if len(result) >= limit or scanned >= max_scan:
+                has_more = True
+                break
+
+            scanned += 1
+            last_dialog = dialog
+            if active.offset_date is None:
+                seen_from_start.add(dialog.id)
+            if dialog.pinned:
+                pinned_seen.add(dialog.id)
+            else:
+                if dialog.date != boundary_date:
+                    boundary_date = dialog.date
+                    boundary_ids = set()
+                boundary_ids.add(dialog.id)
+
+            if not self._s.policy.can_read(_resolved(dialog.entity)):
+                continue
+
+            kind = _chat_type(dialog.entity)
+            if allowed_types is not None and kind not in allowed_types:
+                continue
+
+            is_creator = bool(getattr(dialog.entity, "creator", False))
+            if creator_only and not is_creator:
+                continue
+
+            username: str | None = getattr(dialog.entity, "username", None)
+            if search_norm is not None:
+                name_match = search_norm in (dialog.name or "").lower()
+                user_match = username is not None and search_norm in username.lower()
+                if not name_match and not user_match:
+                    continue
+
+            result.append(
+                ChatInfo(
+                    id=dialog.id,
+                    name=dialog.name,
+                    username=username,
+                    unread=dialog.unread_count,
+                    type=kind,
+                    is_creator=is_creator,
+                    is_admin=bool(getattr(dialog.entity, "admin_rights", None)),
+                    archived=bool(dialog.archived),
                 )
-                if len(result) >= limit:
-                    break
-        return result
+            )
+
+        next_cursor: str | None = None
+        if has_more and last_dialog is not None:
+            if last_dialog.pinned:
+                next_state = _DialogCursor(
+                    offset_date=None,
+                    offset_id=0,
+                    offset_peer=InputPeerEmpty(),
+                    ignore_pinned=False,
+                    skip_ids=frozenset(pinned_seen),
+                    archived=archived,
+                )
+            elif last_dialog.date is None:
+                next_state = _DialogCursor(
+                    offset_date=None,
+                    offset_id=0,
+                    offset_peer=InputPeerEmpty(),
+                    ignore_pinned=True,
+                    skip_ids=frozenset(seen_from_start),
+                    archived=archived,
+                )
+            else:
+                offset_id = int(last_dialog.message.id) if last_dialog.message is not None else 0
+                next_state = _DialogCursor(
+                    offset_date=last_dialog.date,
+                    offset_id=offset_id,
+                    offset_peer=last_dialog.input_entity,
+                    ignore_pinned=True,
+                    skip_ids=frozenset(boundary_ids),
+                    archived=archived,
+                )
+            next_cursor = self._save_cursor(next_state)
+
+        return ChatPage(chats=result, has_more=has_more, next_cursor=next_cursor)
 
     async def read_messages(self, chat: str | int, limit: int, search: str | None = None) -> list[MessageInfo]:
         entity = await self._entity(chat)

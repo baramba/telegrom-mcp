@@ -33,7 +33,7 @@ You ──▶ Your agent (Claude Code, Cursor, Codex, Gemini, Copilot, …)
 
 | Tool | Arguments | What it does |
 |---|---|---|
-| `list_chats` | `limit` (default 20, capped at 50) | Recent chats visible under the policy: id, name, username, unread count |
+| `list_chats` | `limit` (default 20, capped at 50), `cursor`, `chat_types`, `creator_only`, `search`, `archived` | Visible chats with metadata (`id`, `name`, `username`, `unread`, `type`, `is_creator`, `is_admin`, `archived`), filtering, and cursor pagination (`chats`, `has_more`, `next_cursor`) |
 | `read_messages` | `chat` (numeric id or `@username`), `limit` (default 20, capped at 50), `search` (optional text filter) | Latest messages of a chat: id, date, sender, outgoing flag, text |
 | `send_message` | `chat`, `text` (1–4000 characters), `reply_to` (optional message id) | Sends a text message — **only** to chats listed in `send.allow` |
 
@@ -191,7 +191,7 @@ Requests that are refused — by design, not by persuasion:
   sending works **only** for `send.allow`.
 - Denied and nonexistent chats produce the **same** error, so the policy never leaks what is hidden.
 - Hard caps enforced by the server: 4000 characters per message, 50 messages per read,
-  10 sends per minute.
+  500 dialogs scanned per `list_chats` call, 10 sends per minute.
 - Message text returned to the agent is marked as **untrusted third-party content**
   (prompt-injection defence).
 - Secrets come from the environment only; the session file is `0600` inside a `0700` directory.
