@@ -33,7 +33,7 @@ You ──▶ Your agent (Claude Code, Cursor, Codex, Gemini, Copilot, …)
 
 | Tool | Arguments | What it does |
 |---|---|---|
-| `list_chats` | `limit` (default 20, capped at 50) | Recent chats visible under the policy: id, name, username, unread count |
+| `list_chats` | `limit` (default 20, capped at 50), `cursor`, `chat_types`, `creator_only`, `search`, `archived` | Visible chats with metadata (`id`, `name`, `username`, `unread`, `type`, `is_creator`, `is_admin`, `archived`), filtering, and cursor pagination (`chats`, `has_more`, `next_cursor`) |
 | `read_messages` | `chat` (numeric id or `@username`), `limit` (default 20, capped at 50), `search` (optional text filter) | Latest messages of a chat: id, date, sender, outgoing flag, text |
 | `send_message` | `chat`, `text` (1–4000 characters), `reply_to` (optional message id) | Sends a text message — **only** to chats listed in `send.allow` |
 

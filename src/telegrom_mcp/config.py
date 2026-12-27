@@ -51,6 +51,7 @@ class Settings:
     proxy: ProxyConfig | None = None
     max_message_chars: int = 4000
     max_read_limit: int = 50
+    max_scan_dialogs: int = 500
     send_rate_per_minute: int = 10
 
 
