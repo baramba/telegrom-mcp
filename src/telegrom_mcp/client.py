@@ -47,7 +47,12 @@ def _sender_name(entity: Any) -> str:
 class GuardedTelegram:
     def __init__(self, settings: Settings) -> None:
         self._s = settings
-        self._client = TelegramClient(str(settings.session_path), settings.api_id, settings.api_hash)
+        self._client = TelegramClient(
+            str(settings.session_path),
+            settings.api_id,
+            settings.api_hash,
+            proxy=settings.proxy,
+        )
         self._sent: deque[float] = deque()
 
     async def connect(self) -> None:
