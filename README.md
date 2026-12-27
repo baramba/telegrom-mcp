@@ -191,7 +191,7 @@ Requests that are refused — by design, not by persuasion:
   sending works **only** for `send.allow`.
 - Denied and nonexistent chats produce the **same** error, so the policy never leaks what is hidden.
 - Hard caps enforced by the server: 4000 characters per message, 50 messages per read,
-  10 sends per minute.
+  500 dialogs scanned per `list_chats` call, 10 sends per minute.
 - Message text returned to the agent is marked as **untrusted third-party content**
   (prompt-injection defence).
 - Secrets come from the environment only; the session file is `0600` inside a `0700` directory.

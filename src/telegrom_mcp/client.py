@@ -6,17 +6,17 @@ from collections import OrderedDict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from telethon import TelegramClient, utils
 from telethon.tl.custom import Dialog
-from telethon.tl.types import Channel, InputPeerEmpty, Message, User
+from telethon.tl.types import Channel, ChannelForbidden, InputPeerEmpty, Message, User
 
 from telegrom_mcp.config import Settings
 from telegrom_mcp.policy import ResolvedChat
 
 ChatType = Literal["user", "bot", "group", "supergroup", "channel"]
-VALID_CHAT_TYPES: frozenset[str] = frozenset({"user", "bot", "group", "supergroup", "channel"})
+_VALID_CHAT_TYPES: frozenset[str] = frozenset(get_args(ChatType))
 _MAX_CURSORS = 128
 
 
@@ -49,7 +49,7 @@ class _DialogCursor:
     offset_id: int
     offset_peer: Any
     ignore_pinned: bool
-    seen_ids: frozenset[int]
+    skip_ids: frozenset[int]
     archived: bool | None
 
 
@@ -69,7 +69,7 @@ def _resolved(entity: Any) -> ResolvedChat:
 def _chat_type(entity: Any) -> ChatType:
     if isinstance(entity, User):
         return "bot" if entity.bot else "user"
-    if isinstance(entity, Channel):
+    if isinstance(entity, (Channel, ChannelForbidden)):
         return "supergroup" if entity.megagroup else "channel"
     return "group"
 
@@ -78,9 +78,9 @@ def _normalize_chat_types(chat_types: Sequence[str] | None) -> frozenset[str] | 
     if not chat_types:
         return None
     normalized = frozenset(t.strip().lower() for t in chat_types)
-    invalid = sorted(normalized - VALID_CHAT_TYPES)
+    invalid = sorted(normalized - _VALID_CHAT_TYPES)
     if invalid:
-        allowed = ", ".join(sorted(VALID_CHAT_TYPES))
+        allowed = ", ".join(sorted(_VALID_CHAT_TYPES))
         raise ValueError(f"Unsupported chat type(s): {', '.join(invalid)}. Expected: {allowed}")
     return normalized
 
@@ -146,19 +146,27 @@ class GuardedTelegram:
         limit = max(1, min(limit, self._s.max_read_limit))
         max_scan = max(1, self._s.max_scan_dialogs)
 
-        state: _DialogCursor | None = None
+        active = _DialogCursor(
+            offset_date=None,
+            offset_id=0,
+            offset_peer=InputPeerEmpty(),
+            ignore_pinned=False,
+            skip_ids=frozenset(),
+            archived=archived,
+        )
         if cursor is not None:
-            state = self._cursors.get(cursor)
-            if state is None:
+            saved = self._cursors.get(cursor)
+            if saved is None:
                 raise ValueError("Invalid or expired cursor")
-            if state.archived != archived:
+            if saved.archived != archived:
                 raise ValueError("Cursor does not match archived filter")
             self._cursors.move_to_end(cursor)
+            active = saved
 
-        skip_ids = state.seen_ids if state is not None else frozenset()
-        pinned_seen: set[int] = set(state.seen_ids) if (state is not None and not state.ignore_pinned) else set()
-        boundary_date: datetime | None = state.offset_date if (state is not None and state.ignore_pinned) else None
-        boundary_ids: set[int] = set(state.seen_ids) if (state is not None and state.ignore_pinned) else set()
+        pinned_seen: set[int] = set(active.skip_ids) if not active.ignore_pinned else set()
+        seen_from_start: set[int] = set(active.skip_ids) if active.offset_date is None else set()
+        boundary_date: datetime | None = active.offset_date if active.ignore_pinned else None
+        boundary_ids: set[int] = set(active.skip_ids) if active.ignore_pinned else set()
 
         result: list[ChatInfo] = []
         last_dialog: Dialog | None = None
@@ -166,16 +174,16 @@ class GuardedTelegram:
         has_more = False
 
         async for d in self._client.iter_dialogs(
-            limit=None,
-            offset_date=state.offset_date if state is not None else None,
-            offset_id=state.offset_id if state is not None else 0,
-            offset_peer=state.offset_peer if state is not None else InputPeerEmpty(),
-            ignore_pinned=state.ignore_pinned if state is not None else False,
+            limit=max_scan + len(active.skip_ids) + 1,
+            offset_date=active.offset_date,
+            offset_id=active.offset_id,
+            offset_peer=active.offset_peer,
+            ignore_pinned=active.ignore_pinned,
             ignore_migrated=True,
             archived=archived,
         ):
             dialog: Dialog = d
-            if dialog.id in skip_ids:
+            if dialog.id in active.skip_ids:
                 continue
             if len(result) >= limit or scanned >= max_scan:
                 has_more = True
@@ -183,6 +191,8 @@ class GuardedTelegram:
 
             scanned += 1
             last_dialog = dialog
+            if active.offset_date is None:
+                seen_from_start.add(dialog.id)
             if dialog.pinned:
                 pinned_seen.add(dialog.id)
             else:
@@ -230,7 +240,16 @@ class GuardedTelegram:
                     offset_id=0,
                     offset_peer=InputPeerEmpty(),
                     ignore_pinned=False,
-                    seen_ids=frozenset(pinned_seen),
+                    skip_ids=frozenset(pinned_seen),
+                    archived=archived,
+                )
+            elif last_dialog.date is None:
+                next_state = _DialogCursor(
+                    offset_date=None,
+                    offset_id=0,
+                    offset_peer=InputPeerEmpty(),
+                    ignore_pinned=True,
+                    skip_ids=frozenset(seen_from_start),
                     archived=archived,
                 )
             else:
@@ -240,7 +259,7 @@ class GuardedTelegram:
                     offset_id=offset_id,
                     offset_peer=last_dialog.input_entity,
                     ignore_pinned=True,
-                    seen_ids=frozenset(boundary_ids),
+                    skip_ids=frozenset(boundary_ids),
                     archived=archived,
                 )
             next_cursor = self._save_cursor(next_state)

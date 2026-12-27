@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
-from telethon.tl.types import Channel, Chat, ChatAdminRights, User
+from telethon.tl.types import Channel, ChannelForbidden, Chat, ChatAdminRights, User
 
 from telegrom_mcp import server
 from telegrom_mcp.client import GuardedTelegram
@@ -398,5 +398,42 @@ def test_server_list_chats_returns_page_dict_and_maps_value_error(
 
         with pytest.raises(ToolError, match="Unsupported chat type"):
             await server.list_chats(chat_types=["bogus"])
+
+    asyncio.run(_run())
+
+
+def test_list_chats_read_allowlist_and_bounded_iter_limit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    dialogs = [
+        FakeDialog(_user(1, username="allowed"), name="Allowed", dialog_id=1, date=BASE_TIME),
+        FakeDialog(_user(2, username="other"), name="Other", dialog_id=2, date=BASE_TIME - timedelta(minutes=1)),
+    ]
+    policy = Policy(read_allow=frozenset({ChatRef.parse("@allowed")}))
+    tg, fake = _make_tg(monkeypatch, tmp_path, dialogs, policy=policy, max_scan_dialogs=10)
+    page = asyncio.run(tg.list_chats(5))
+    assert [c.name for c in page.chats] == ["Allowed"]
+    assert fake.calls[0]["limit"] == 11
+
+
+def test_list_chats_channel_forbidden_and_date_none_pagination(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    forbidden_ch = ChannelForbidden(id=10, access_hash=1, title="Old Channel", broadcast=True)
+    forbidden_sg = ChannelForbidden(id=11, access_hash=2, title="Old Group", megagroup=True)
+    dialogs = [
+        FakeDialog(forbidden_ch, name="Old Channel", dialog_id=-1000000000010, date=None),
+        FakeDialog(_user(1), name="No Date 1", dialog_id=1, date=None),
+        FakeDialog(forbidden_sg, name="Old Group", dialog_id=-1000000000011, date=None),
+    ]
+    tg, _ = _make_tg(monkeypatch, tmp_path, dialogs)
+
+    async def _run() -> None:
+        seen: list[tuple[str, str]] = []
+        cursor: str | None = None
+        for _ in range(5):
+            page = await tg.list_chats(1, cursor=cursor)
+            seen.extend((c.name, c.type) for c in page.chats)
+            if not page.has_more:
+                assert page.next_cursor is None
+                break
+            cursor = page.next_cursor
+        assert seen == [("Old Channel", "channel"), ("No Date 1", "user"), ("Old Group", "supergroup")]
 
     asyncio.run(_run())
