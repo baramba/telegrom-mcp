@@ -5,16 +5,26 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 from urllib.parse import unquote, urlparse
 
 from telegrom_mcp.policy import ChatRef, Policy
 
 CONFIG_DIR = Path(os.environ.get("TELEGROM_HOME", "~/.config/telegrom-mcp")).expanduser()
 
-ProxyConfig = dict[str, str | int | bool | None]
+
+class ProxyConfig(TypedDict):
+    proxy_type: str
+    addr: str
+    port: int
+    rdns: bool
+    username: str | None
+    password: str | None
+
 
 _PROXY_ENV_VARS = (
     "TELEGRAM_PROXY",
+    "telegram_proxy",
     "ALL_PROXY",
     "all_proxy",
     "HTTPS_PROXY",
@@ -46,19 +56,22 @@ class Settings:
 
 def parse_proxy(url: str, source: str = "proxy") -> ProxyConfig:
     """Parse a proxy URL into the dict format accepted by Telethon / python-socks."""
-    parsed = urlparse(url.strip())
-    proxy_type = _PROXY_SCHEMES.get(parsed.scheme.lower())
-    if proxy_type is None:
-        raise ValueError(f"Unsupported proxy scheme in {source}; expected http, socks4, or socks5")
     try:
+        parsed = urlparse(url.strip())
+        proxy_type = _PROXY_SCHEMES.get(parsed.scheme.lower())
+        if proxy_type is None:
+            raise ValueError(f"Unsupported proxy scheme in {source}; expected http, socks4, or socks5")
+        hostname = parsed.hostname
         port = parsed.port
     except ValueError as exc:
-        raise ValueError(f"Invalid proxy port in {source}") from exc
-    if not parsed.hostname or port is None:
+        if str(exc).startswith("Unsupported proxy scheme"):
+            raise
+        raise ValueError(f"Invalid proxy URL in {source}") from None
+    if not hostname or not port:
         raise ValueError(f"Invalid proxy URL in {source}: host and port are required")
     return {
         "proxy_type": proxy_type,
-        "addr": parsed.hostname,
+        "addr": hostname,
         "port": port,
         "rdns": True,
         "username": unquote(parsed.username) if parsed.username is not None else None,
