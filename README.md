@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](pyproject.toml)
 
-A **policy-guarded Telegram MCP server** for your **personal** Telegram account (Telethon, stdio).
+A **policy-guarded Telegram MCP server** for your **personal** Telegram account (Telethon, stdio or local streamable HTTP).
 It gives an AI coding agent exactly three abilities — **list chats, read messages, send messages** —
 under an access policy you control. There is deliberately **no** delete, forward, edit, join, or
 file access: those tools simply do not exist.
@@ -162,6 +162,26 @@ After registering, restart your agent session.
 
 </details>
 
+### Multiple concurrent agent sessions (local HTTP mode)
+
+Telethon stores its session in a single SQLite file (`~/.config/telegrom-mcp/session.session`). Running two `stdio` instances at the same time fails with a locked-session error. To share one connection across multiple agent sessions (e.g., several `agy` terminals), run a single local `streamable-http` server (loopback hosts only):
+
+```bash
+telegrom-mcp --transport streamable-http --host 127.0.0.1 --port 8765
+```
+
+Then point your clients to `http://127.0.0.1:8765/mcp` (e.g., in `~/.gemini/config/mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "telegram": {
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
 Then check it works — ask your agent: *"What Telegram chats can you see?"*
 Sending is **disabled by default** (the send list starts empty) — that is normal and safe.
 
@@ -221,6 +241,7 @@ If your MCP agent does not inherit shell proxy variables, pass `--env TELEGRAM_P
 |---|---|---|
 | `Environment variable TELEGRAM_API_ID is required` | Variables were exported in another terminal, or the agent started before you exported | Re-export in the terminal you start the agent from, re-register, restart the session |
 | `Connection to Telegram failed` / `TimeoutError` | Direct TCP connection to Telegram is blocked or timed out | Set `TELEGRAM_PROXY` (or `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`) and retry; see [Proxy](#proxy) |
+| `Telegram session is already in use` | Another `telegrom-mcp` process holds `session.session` | Stop the other instance, or share one `--transport streamable-http` server across sessions |
 | `Not logged in` / `Telegram client is not ready` | One-time login not completed | Run `telegrom-mcp-login` yourself in a terminal |
 | `Chat not found or access denied` | Chat is in `deny`, or missing from `read.allow` / `send.allow` | Check `~/.config/telegrom-mcp/config.toml` |
 | `Send rate limit reached` | 10 messages/minute cap | Wait a minute and retry — do not try to bypass it |

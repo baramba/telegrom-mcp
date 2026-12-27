@@ -1,6 +1,7 @@
 """Telethon wrapper that enforces the policy on every operation."""
 
 import secrets
+import sqlite3
 import time
 from collections import OrderedDict, deque
 from collections.abc import Sequence
@@ -104,7 +105,16 @@ class GuardedTelegram:
         self._cursors: OrderedDict[str, _DialogCursor] = OrderedDict()
 
     async def connect(self) -> None:
-        await self._client.connect()
+        try:
+            await self._client.connect()
+        except sqlite3.OperationalError as exc:
+            err_code = getattr(exc, "sqlite_errorcode", None)
+            if err_code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or "database is locked" in str(exc).lower():
+                raise SystemExit(
+                    "Telegram session is already in use by another telegrom-mcp process. "
+                    "Stop it, or run one shared server with --transport streamable-http."
+                ) from exc
+            raise
         if not await self._client.is_user_authorized():
             raise SystemExit("Not logged in. Run: uv run telegrom-mcp-login")
 
