@@ -5,7 +5,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 from urllib.parse import unquote, urlparse
 
 from telegrom_mcp.policy import ChatRef, Policy
@@ -49,10 +49,12 @@ class Settings:
     session_path: Path
     policy: Policy
     proxy: ProxyConfig | None = None
+    media_dirs: tuple[Path, ...] = ()
     max_message_chars: int = 4000
     max_read_limit: int = 50
     max_scan_dialogs: int = 500
     send_rate_per_minute: int = 10
+    max_image_bytes: int = 10 * 1024 * 1024
 
 
 def parse_proxy(url: str, source: str = "proxy") -> ProxyConfig:
@@ -94,18 +96,68 @@ def _refs(values: list[str | int]) -> frozenset[ChatRef]:
     return frozenset(ChatRef.parse(v) for v in values)
 
 
+def _load_toml(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    with path.open("rb") as f:
+        return tomllib.load(f)
+
+
+def _parse_media_dirs(values: Any) -> tuple[Path, ...]:
+    if values is None:
+        return ()
+    if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+        raise ValueError("send.media_dirs must be a list of directory path strings")
+    dirs: list[Path] = []
+    for raw in values:
+        entry = raw.strip()
+        if not entry:
+            raise ValueError("send.media_dirs entries must not be empty")
+        p = Path(entry).expanduser()
+        if not p.is_absolute():
+            raise ValueError(f"send.media_dirs entries must be absolute paths (got {raw!r})")
+        dirs.append(p)
+    return tuple(dirs)
+
+
+def load_config(path: Path) -> tuple[Policy, tuple[Path, ...]]:
+    """Parse policy and media_dirs from a single TOML read."""
+    raw = _load_toml(path)
+    if not raw:
+        return Policy(), ()
+    read, send = raw.get("read", {}), raw.get("send", {})
+    if not isinstance(send, dict):
+        raise ValueError("send section must be a table")
+    policy = Policy(
+        deny=_refs(raw.get("deny", [])),
+        read_allow=_refs(read.get("allow", [])),
+        send_allow=_refs(send.get("allow", [])),
+    )
+    return policy, _parse_media_dirs(send.get("media_dirs"))
+
+
 def load_policy(path: Path) -> Policy:
     """Missing file -> read-only for every chat, sending disabled."""
-    if not path.exists():
+    raw = _load_toml(path)
+    if not raw:
         return Policy()
-    with path.open("rb") as f:
-        raw = tomllib.load(f)
     read, send = raw.get("read", {}), raw.get("send", {})
     return Policy(
         deny=_refs(raw.get("deny", [])),
         read_allow=_refs(read.get("allow", [])),
         send_allow=_refs(send.get("allow", [])),
     )
+
+
+def load_media_dirs(path: Path) -> tuple[Path, ...]:
+    """Missing file or omitted send.media_dirs -> empty tuple (image sending disabled)."""
+    raw = _load_toml(path)
+    if not raw:
+        return ()
+    send = raw.get("send", {})
+    if not isinstance(send, dict):
+        raise ValueError("send section must be a table")
+    return _parse_media_dirs(send.get("media_dirs"))
 
 
 def load_settings() -> Settings:
@@ -116,6 +168,7 @@ def load_settings() -> Settings:
         raise SystemExit(f"Environment variable {exc.args[0]} is required") from exc
     try:
         proxy = load_proxy()
+        policy, media_dirs = load_config(CONFIG_DIR / "config.toml")
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     os.umask(0o077)  # session files must never be group/world readable
@@ -124,6 +177,7 @@ def load_settings() -> Settings:
         api_id=api_id,
         api_hash=api_hash,
         session_path=CONFIG_DIR / "session",
-        policy=load_policy(CONFIG_DIR / "config.toml"),
+        policy=policy,
         proxy=proxy,
+        media_dirs=media_dirs,
     )

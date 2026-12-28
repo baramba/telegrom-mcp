@@ -11,3 +11,5 @@ allow = []
 [send]
 # Empty = sending disabled. Only these chats can be written to.
 allow = ["@my_notes_channel"]
+# Empty = image sending disabled. Absolute paths to directories allowed for send_image.
+media_dirs = []
