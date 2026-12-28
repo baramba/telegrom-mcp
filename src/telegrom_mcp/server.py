@@ -15,7 +15,7 @@ from mcp.types import ToolAnnotations
 from telegrom_mcp.client import AccessDenied, GuardedTelegram
 from telegrom_mcp.config import load_settings
 
-_GRACEFUL_SHUTDOWN_TIMEOUT = 2
+_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 2
 
 _tg: GuardedTelegram | None = None
 
@@ -150,7 +150,7 @@ async def _run_streamable_http(args: argparse.Namespace) -> None:
         host=args.host,
         port=args.port,
         log_level=mcp.settings.log_level.lower(),
-        timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT,
+        timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
     )
     await uvicorn.Server(config).serve()
 

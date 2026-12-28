@@ -145,14 +145,21 @@ def test_run_streamable_http_configures_graceful_shutdown_timeout(monkeypatch: p
     assert config.app == "app"
     assert config.host == "127.0.0.2"
     assert config.port == 9123
-    assert config.timeout_graceful_shutdown == server._GRACEFUL_SHUTDOWN_TIMEOUT
+    assert config.log_level == server.mcp.settings.log_level.lower()
+    assert config.timeout_graceful_shutdown == server._GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
     assert captured["served"] is True
 
 
-def test_streamable_http_shutdown_exits_with_open_streaming_connection() -> None:
+def test_streamable_http_shutdown_exits_with_open_streaming_connection(monkeypatch: pytest.MonkeyPatch) -> None:
     async def run() -> None:
         ready = asyncio.Event()
         lifespan_shutdown = asyncio.Event()
+        created: list[uvicorn.Server] = []
+
+        class SpyServer(uvicorn.Server):
+            def __init__(self, config: uvicorn.Config) -> None:
+                super().__init__(config)
+                created.append(self)
 
         async def streaming_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
             if scope["type"] == "lifespan":
@@ -179,23 +186,21 @@ def test_streamable_http_shutdown_exits_with_open_streaming_connection() -> None
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
 
-        config = uvicorn.Config(
-            streaming_app,
-            host="127.0.0.1",
-            port=port,
-            log_level="warning",
-            timeout_graceful_shutdown=1,
-        )
-        uv_server = uvicorn.Server(config)
-        serve_task = asyncio.create_task(uv_server.serve())
+        monkeypatch.setattr(server.mcp, "streamable_http_app", lambda **_: streaming_app)
+        monkeypatch.setattr(server, "_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS", 1)
+        monkeypatch.setattr(uvicorn, "Server", SpyServer)
+
+        args = server._parse_args(["--transport", "streamable-http", "--host", "127.0.0.1", "--port", str(port)])
+        serve_task = asyncio.create_task(server._run_streamable_http(args))
 
         for _ in range(50):
-            if uv_server.started:
+            if created and created[0].started:
                 break
             await asyncio.sleep(0.02)
-        assert uv_server.started
+        assert created and created[0].started
+        uv_server = created[0]
 
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        _reader, writer = await asyncio.open_connection("127.0.0.1", port)
         try:
             writer.write(b"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
             await writer.drain()
@@ -207,7 +212,6 @@ def test_streamable_http_shutdown_exits_with_open_streaming_connection() -> None
         finally:
             writer.close()
             await writer.wait_closed()
-            del reader
 
     asyncio.run(run())
 
