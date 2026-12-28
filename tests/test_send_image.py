@@ -10,7 +10,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from telegrom_mcp import server
 from telegrom_mcp.client import AccessDenied, GuardedTelegram
-from telegrom_mcp.config import Settings, load_media_dirs
+from telegrom_mcp.config import Settings, load_config, load_media_dirs
 from telegrom_mcp.policy import ChatRef, Policy
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
@@ -123,6 +123,15 @@ def test_load_media_dirs_defaults_and_validation(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="list of directory path strings"):
         load_media_dirs(cfg)
 
+    cfg.write_text(f'[send]\nallow = [100]\nmedia_dirs = ["{media}"]\n')
+    policy, dirs = load_config(cfg)
+    assert dirs == (media,)
+    assert policy.send_allow == frozenset({ChatRef.parse(100)})
+
+    cfg.write_text('send = "invalid"\n')
+    with pytest.raises(ValueError, match="send section must be a table"):
+        load_config(cfg)
+
 
 @pytest.mark.parametrize(
     ("filename", "content", "expected_name"),
@@ -177,6 +186,11 @@ def test_send_image_disabled_when_media_dirs_empty(monkeypatch: pytest.MonkeyPat
     img.write_bytes(PNG_BYTES)
 
     tg, fake = _make_tg(monkeypatch, tmp_path, media_dirs=())
+
+    async def fail_get_entity(_chat: str | int) -> Any:
+        raise AssertionError("get_entity must not be called when media_dirs is empty")
+
+    monkeypatch.setattr(fake, "get_entity", fail_get_entity)
     with pytest.raises(AccessDenied, match="disabled"):
         asyncio.run(tg.send_image(100, str(img)))
     assert fake.sent_files == []
@@ -207,6 +221,7 @@ def test_send_image_rejects_outside_traversal_and_missing_with_same_error(
     candidates = [
         str(secret),
         f"{media}/../secret.png",
+        f"{media}/sub/../ok.png",
         str(media / "missing.png"),
         "relative.png",
         f"{media}/ok.png\x00.txt",
@@ -224,8 +239,9 @@ def test_send_image_rejects_outside_traversal_and_missing_with_same_error(
 
 def test_send_image_rejects_symlinks_and_parent_escape(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     media = tmp_path / "media"
-    media.mkdir()
-    real_in = media / "real.png"
+    sub = media / "sub"
+    sub.mkdir(parents=True)
+    real_in = sub / "real.png"
     real_in.write_bytes(PNG_BYTES)
     outside_dir = tmp_path / "outside"
     outside_dir.mkdir()
@@ -238,9 +254,11 @@ def test_send_image_rejects_symlinks_and_parent_escape(monkeypatch: pytest.Monke
     leaf_internal.symlink_to(real_in)
     dir_escape = media / "dir_link"
     dir_escape.symlink_to(outside_dir)
+    dir_internal = media / "internal_dir_link"
+    dir_internal.symlink_to(sub)
 
     tg, fake = _make_tg(monkeypatch, tmp_path, media_dirs=(media,))
-    for path in (leaf_escape, leaf_internal, dir_escape / "leak.png"):
+    for path in (leaf_escape, leaf_internal, dir_escape / "leak.png", dir_internal / "real.png"):
         with pytest.raises(AccessDenied, match=r"^Image path is not allowed$"):
             asyncio.run(tg.send_image(100, str(path)))
     assert fake.sent_files == []
@@ -280,9 +298,11 @@ def test_send_image_rejects_disallowed_extension_and_spoofed_bytes(
     tg, fake = _make_tg(monkeypatch, tmp_path, media_dirs=(media,))
     with pytest.raises(ValueError, match="Unsupported image format"):
         asyncio.run(tg.send_image(100, str(svg)))
+    with pytest.raises(ValueError, match="Unsupported image format"):
+        asyncio.run(tg.send_image(100, str(media / "nonexistent.env")))
     with pytest.raises(ValueError, match="does not match"):
         asyncio.run(tg.send_image(100, str(spoof)))
-    with pytest.raises(ValueError, match="empty"):
+    with pytest.raises(ValueError, match="does not match"):
         asyncio.run(tg.send_image(100, str(empty)))
     assert fake.sent_files == []
 

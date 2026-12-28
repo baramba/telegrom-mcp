@@ -120,6 +120,22 @@ def _parse_media_dirs(values: Any) -> tuple[Path, ...]:
     return tuple(dirs)
 
 
+def load_config(path: Path) -> tuple[Policy, tuple[Path, ...]]:
+    """Parse policy and media_dirs from a single TOML read."""
+    raw = _load_toml(path)
+    if not raw:
+        return Policy(), ()
+    read, send = raw.get("read", {}), raw.get("send", {})
+    if not isinstance(send, dict):
+        raise ValueError("send section must be a table")
+    policy = Policy(
+        deny=_refs(raw.get("deny", [])),
+        read_allow=_refs(read.get("allow", [])),
+        send_allow=_refs(send.get("allow", [])),
+    )
+    return policy, _parse_media_dirs(send.get("media_dirs"))
+
+
 def load_policy(path: Path) -> Policy:
     """Missing file -> read-only for every chat, sending disabled."""
     raw = _load_toml(path)
@@ -152,9 +168,7 @@ def load_settings() -> Settings:
         raise SystemExit(f"Environment variable {exc.args[0]} is required") from exc
     try:
         proxy = load_proxy()
-        config_path = CONFIG_DIR / "config.toml"
-        policy = load_policy(config_path)
-        media_dirs = load_media_dirs(config_path)
+        policy, media_dirs = load_config(CONFIG_DIR / "config.toml")
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     os.umask(0o077)  # session files must never be group/world readable
