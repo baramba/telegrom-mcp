@@ -1,12 +1,17 @@
 """Telethon wrapper that enforces the policy on every operation."""
 
+import asyncio
+import io
+import os
 import secrets
 import sqlite3
+import stat
 import time
 from collections import OrderedDict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Literal, get_args
 
 from telethon import TelegramClient, utils
@@ -19,6 +24,14 @@ from telegrom_mcp.policy import ResolvedChat
 ChatType = Literal["user", "bot", "group", "supergroup", "channel"]
 _VALID_CHAT_TYPES: frozenset[str] = frozenset(get_args(ChatType))
 _MAX_CURSORS = 128
+_IMAGE_DENIED = "Image path is not allowed"
+_SAFE_IMAGE_NAMES: dict[str, str] = {
+    ".jpg": "image.jpg",
+    ".jpeg": "image.jpg",
+    ".png": "image.png",
+    ".gif": "image.gif",
+    ".webp": "image.webp",
+}
 
 
 class AccessDenied(Exception):
@@ -90,6 +103,99 @@ def _sender_name(entity: Any) -> str:
     if isinstance(entity, User):
         return " ".join(p for p in (entity.first_name, entity.last_name) if p) or entity.username or str(entity.id)
     return getattr(entity, "title", None) or str(getattr(entity, "id", "?"))
+
+
+def _matches_image_signature(ext: str, data: bytes) -> bool:
+    if ext in (".jpg", ".jpeg"):
+        return data.startswith(b"\xff\xd8\xff")
+    if ext == ".png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext == ".gif":
+        return data.startswith((b"GIF87a", b"GIF89a"))
+    if ext == ".webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
+def _open_confined_file(root: Path, rel_parts: tuple[str, ...]) -> int:
+    """Open a regular file inside `root` without following symlinks in any relative component."""
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    if os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY"):
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+        dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for part in rel_parts[:-1]:
+                next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+            return os.open(rel_parts[-1], file_flags, dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
+    return os.open(root.joinpath(*rel_parts), file_flags)
+
+
+def _read_allowed_image(raw_path: str, media_dirs: Sequence[Path], max_bytes: int) -> tuple[bytes, str]:
+    """Validate and read an image from an allowlisted directory without leaking path details."""
+    if not media_dirs:
+        raise AccessDenied("Sending images is disabled")
+    if not raw_path or "\x00" in raw_path or not raw_path.strip():
+        raise AccessDenied(_IMAGE_DENIED)
+
+    candidate = Path(raw_path.strip()).expanduser()
+    if not candidate.is_absolute():
+        raise AccessDenied(_IMAGE_DENIED)
+
+    try:
+        if candidate.is_symlink():
+            raise AccessDenied(_IMAGE_DENIED)
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        raise AccessDenied(_IMAGE_DENIED) from None
+
+    matched_root: Path | None = None
+    for root in media_dirs:
+        try:
+            resolved_root = root.resolve(strict=True)
+        except OSError:
+            continue
+        if resolved_root.is_dir() and resolved != resolved_root and resolved.is_relative_to(resolved_root):
+            matched_root = resolved_root
+            break
+    if matched_root is None:
+        raise AccessDenied(_IMAGE_DENIED)
+
+    ext = resolved.suffix.lower()
+    safe_name = _SAFE_IMAGE_NAMES.get(ext)
+    if safe_name is None:
+        raise ValueError(f"Unsupported image format. Allowed extensions: {', '.join(sorted(_SAFE_IMAGE_NAMES))}")
+
+    rel_parts = resolved.relative_to(matched_root).parts
+    try:
+        fd = _open_confined_file(matched_root, rel_parts)
+    except OSError:
+        raise AccessDenied(_IMAGE_DENIED) from None
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise AccessDenied(_IMAGE_DENIED)
+        if st.st_size > max_bytes:
+            raise ValueError(f"Image must be at most {max_bytes} bytes")
+        fh = os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+
+    with fh:
+        data = fh.read(max_bytes + 1)
+
+    if len(data) > max_bytes:
+        raise ValueError(f"Image must be at most {max_bytes} bytes")
+    if not data:
+        raise ValueError("Image file is empty")
+    if not _matches_image_signature(ext, data):
+        raise ValueError("File content does not match an allowed image format")
+    return data, safe_name
 
 
 class GuardedTelegram:
@@ -296,17 +402,52 @@ class GuardedTelegram:
             )
         return out
 
-    async def send_message(self, chat: str | int, text: str, reply_to: int | None = None) -> int:
-        entity = await self._entity(chat)
-        if not self._s.policy.can_send(_resolved(entity)):
-            raise AccessDenied("Sending to this chat is not allowed")
-        if not text.strip() or len(text) > self._s.max_message_chars:
-            raise ValueError(f"Text must be 1..{self._s.max_message_chars} characters")
+    def _consume_send_slot(self) -> None:
         now = time.monotonic()
         while self._sent and now - self._sent[0] > 60:
             self._sent.popleft()
         if len(self._sent) >= self._s.send_rate_per_minute:
             raise AccessDenied("Send rate limit reached, try again later")
         self._sent.append(now)
+
+    async def send_message(self, chat: str | int, text: str, reply_to: int | None = None) -> int:
+        entity = await self._entity(chat)
+        if not self._s.policy.can_send(_resolved(entity)):
+            raise AccessDenied("Sending to this chat is not allowed")
+        if not text.strip() or len(text) > self._s.max_message_chars:
+            raise ValueError(f"Text must be 1..{self._s.max_message_chars} characters")
+        self._consume_send_slot()
         sent = await self._client.send_message(entity, text, reply_to=reply_to, link_preview=False)
+        return int(sent.id)
+
+    async def send_image(
+        self,
+        chat: str | int,
+        path: str,
+        caption: str | None = None,
+        reply_to: int | None = None,
+    ) -> int:
+        entity = await self._entity(chat)
+        if not self._s.policy.can_send(_resolved(entity)):
+            raise AccessDenied("Sending to this chat is not allowed")
+        if not self._s.media_dirs:
+            raise AccessDenied("Sending images is disabled")
+        clean_caption: str | None = None
+        if caption is not None:
+            if len(caption) > self._s.max_message_chars:
+                raise ValueError(f"Caption must be at most {self._s.max_message_chars} characters")
+            clean_caption = caption if caption.strip() else None
+        data, safe_name = await asyncio.to_thread(
+            _read_allowed_image, path, self._s.media_dirs, self._s.max_image_bytes
+        )
+        self._consume_send_slot()
+        buf = io.BytesIO(data)
+        buf.name = safe_name
+        sent = await self._client.send_file(
+            entity,
+            buf,
+            caption=clean_caption,
+            reply_to=reply_to,
+            force_document=False,
+        )
         return int(sent.id)

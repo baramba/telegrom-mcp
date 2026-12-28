@@ -85,6 +85,23 @@ async def send_message(chat: str, text: str, reply_to: int | None = None) -> dic
         raise ToolError(str(exc)) from exc
 
 
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True))
+async def send_image(
+    chat: str,
+    path: str,
+    caption: str | None = None,
+    reply_to: int | None = None,
+) -> dict[str, int]:
+    """Send an image (JPEG, PNG, WEBP, GIF) from a configured send.media_dirs directory.
+
+    Works only for chats in the configured send allowlist when send.media_dirs is non-empty.
+    """
+    try:
+        return {"message_id": await _client().send_image(chat, path, caption, reply_to)}
+    except (AccessDenied, ValueError) as exc:
+        raise ToolError(str(exc)) from exc
+
+
 def _is_loopback_host(host: str) -> bool:
     if host.lower() == "localhost":
         return True

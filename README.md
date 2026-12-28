@@ -3,9 +3,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](pyproject.toml)
 
 A **policy-guarded Telegram MCP server** for your **personal** Telegram account (Telethon, stdio or local streamable HTTP).
-It gives an AI coding agent exactly three abilities — **list chats, read messages, send messages** —
+It gives an AI coding agent exactly four abilities — **list chats, read messages, send text messages, and optionally send images from allowlisted directories** —
 under an access policy you control. There is deliberately **no** delete, forward, edit, join, or
-file access: those tools simply do not exist.
+general file access: those tools simply do not exist.
 
 > **Easiest path:** install the [telegrom-skill](https://github.com/baramba/telegrom-skill) — an
 > agent skill that walks your agent through the whole setup and teaches it the safety rules:
@@ -36,6 +36,7 @@ You ──▶ Your agent (Claude Code, Cursor, Codex, Gemini, Copilot, …)
 | `list_chats` | `limit` (default 20, capped at 50), `cursor`, `chat_types`, `creator_only`, `search`, `archived` | Visible chats with metadata (`id`, `name`, `username`, `unread`, `type`, `is_creator`, `is_admin`, `archived`), filtering, and cursor pagination (`chats`, `has_more`, `next_cursor`) |
 | `read_messages` | `chat` (numeric id or `@username`), `limit` (default 20, capped at 50), `search` (optional text filter) | Latest messages of a chat: id, date, sender, outgoing flag, text |
 | `send_message` | `chat`, `text` (1–4000 characters), `reply_to` (optional message id) | Sends a text message — **only** to chats listed in `send.allow` |
+| `send_image` | `chat`, `path` (absolute path inside `send.media_dirs`), `caption` (optional, up to 4000 chars), `reply_to` (optional) | Sends an image (`jpg`/`jpeg`, `png`, `webp`, `gif`, up to 10 MiB) — **only** to chats in `send.allow` when `send.media_dirs` is non-empty |
 
 ## Requirements
 
@@ -103,7 +104,8 @@ deny = ["@bank_bot", "@BotFather"]   # never readable, never writable — always
 allow = []    # empty = every chat except denied ones; non-empty = only these chats
 
 [send]
-allow = []    # empty = sending is disabled; only these chats can ever be written to
+allow = []        # empty = sending is disabled; only these chats can ever be written to
+media_dirs = []   # empty = image sending is disabled; absolute paths allowed for send_image
 ```
 
 If the file is missing, the server is read-only everywhere and sending is disabled.
@@ -210,13 +212,19 @@ Requests that are refused — by design, not by persuasion:
 - `deny` wins over everything, for reading and sending; `read.allow` optionally narrows reading;
   sending works **only** for `send.allow`.
 - Denied and nonexistent chats produce the **same** error, so the policy never leaks what is hidden.
-- Hard caps enforced by the server: 4000 characters per message, 50 messages per read,
-  500 dialogs scanned per `list_chats` call, 10 sends per minute.
+- Hard caps enforced by the server: 4000 characters per message/caption, 50 messages per read,
+  500 dialogs scanned per `list_chats` call, 10 sends per minute (shared across `send_message` and `send_image`),
+  10 MiB per image.
+- Image sending (`send_image`) is **disabled by default** (`send.media_dirs = []`). When enabled, only regular
+  files inside configured absolute directories are accepted; `..` traversal, symlinks, non-regular files,
+  disallowed extensions, spoofed file headers (magic-byte check), and oversized files are rejected with generic
+  errors that do not leak paths. Files are opened once via a confined descriptor and passed to Telethon as an
+  in-memory buffer with `force_document=False`.
 - Message text returned to the agent is marked as **untrusted third-party content**
   (prompt-injection defence).
 - Secrets come from the environment only; the session file is `0600` inside a `0700` directory.
-- For extra safety keep `send.allow` tiny and leave your agent's per-call approval on for
-  `send_message`.
+- For extra safety keep `send.allow` tiny, leave `send.media_dirs` empty unless needed, and leave your agent's
+  per-call approval on for `send_message` and `send_image`.
 
 ## Proxy
 
