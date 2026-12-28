@@ -15,6 +15,8 @@ from mcp.types import ToolAnnotations
 from telegrom_mcp.client import AccessDenied, GuardedTelegram
 from telegrom_mcp.config import load_settings
 
+_GRACEFUL_SHUTDOWN_TIMEOUT = 2
+
 _tg: GuardedTelegram | None = None
 
 mcp = MCPServer(
@@ -129,6 +131,30 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return args
 
 
+async def _run_streamable_http(args: argparse.Namespace) -> None:
+    """Run streamable HTTP with a bounded graceful shutdown timeout.
+
+    mcp.run_streamable_http_async() omits timeout_graceful_shutdown, which makes
+    Ctrl+C wait forever for open client SSE connections (and on Python 3.12+
+    repeated Ctrl+C still hangs inside asyncio.Server.wait_closed()).
+    """
+    import uvicorn
+
+    starlette_app = mcp.streamable_http_app(
+        streamable_http_path=args.path,
+        transport_security=_transport_security(args.host),
+        host=args.host,
+    )
+    config = uvicorn.Config(
+        starlette_app,
+        host=args.host,
+        port=args.port,
+        log_level=mcp.settings.log_level.lower(),
+        timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT,
+    )
+    await uvicorn.Server(config).serve()
+
+
 async def _serve(args: argparse.Namespace) -> None:
     global _tg
     settings = load_settings()  # fail fast: clean error if TELEGRAM_API_ID/API_HASH are missing
@@ -140,12 +166,7 @@ async def _serve(args: argparse.Namespace) -> None:
         if args.transport == "stdio":
             await mcp.run_stdio_async()
         else:
-            await mcp.run_streamable_http_async(
-                host=args.host,
-                port=args.port,
-                streamable_http_path=args.path,
-                transport_security=_transport_security(args.host),
-            )
+            await _run_streamable_http(args)
     finally:
         await _tg.disconnect()
         _tg = None
