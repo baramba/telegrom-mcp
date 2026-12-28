@@ -24,6 +24,7 @@ from telegrom_mcp.policy import ResolvedChat
 ChatType = Literal["user", "bot", "group", "supergroup", "channel"]
 _VALID_CHAT_TYPES: frozenset[str] = frozenset(get_args(ChatType))
 _MAX_CURSORS = 128
+_ARCHIVED_FOLDER_ID = 1
 _IMAGE_DENIED = "Image path is not allowed"
 
 
@@ -74,6 +75,7 @@ class _DialogCursor:
     ignore_pinned: bool
     skip_ids: frozenset[int]
     archived: bool | None
+    stage_archived: bool
 
 
 @dataclass(frozen=True)
@@ -83,6 +85,18 @@ class MessageInfo:
     sender: str
     outgoing: bool
     text: str
+
+
+def _is_archived(dialog: Dialog) -> bool:
+    """Return True only for Telegram's archive folder (folder_id == 1).
+
+    Telethon sets Dialog.archived to `folder_id is not None`, which misclassifies
+    main-folder dialogs with explicit folder_id == 0 as archived.
+    """
+    raw_dialog = getattr(dialog, "dialog", None)
+    if raw_dialog is not None:
+        return getattr(raw_dialog, "folder_id", None) == _ARCHIVED_FOLDER_ID
+    return bool(dialog.archived)
 
 
 def _resolved(entity: Any) -> ResolvedChat:
@@ -263,6 +277,7 @@ class GuardedTelegram:
             ignore_pinned=False,
             skip_ids=frozenset(),
             archived=archived,
+            stage_archived=bool(archived),
         )
         if cursor is not None:
             saved = self._cursors.get(cursor)
@@ -273,107 +288,138 @@ class GuardedTelegram:
             self._cursors.move_to_end(cursor)
             active = saved
 
-        pinned_seen: set[int] = set(active.skip_ids) if not active.ignore_pinned else set()
-        seen_from_start: set[int] = set(active.skip_ids) if active.offset_date is None else set()
-        boundary_date: datetime | None = active.offset_date if active.ignore_pinned else None
-        boundary_ids: set[int] = set(active.skip_ids) if active.ignore_pinned else set()
-
         result: list[ChatInfo] = []
-        last_dialog: Dialog | None = None
         scanned = 0
-        has_more = False
+        next_state: _DialogCursor | None = None
 
-        async for d in self._client.iter_dialogs(
-            limit=max_scan + len(active.skip_ids) + 1,
-            offset_date=active.offset_date,
-            offset_id=active.offset_id,
-            offset_peer=active.offset_peer,
-            ignore_pinned=active.ignore_pinned,
-            ignore_migrated=True,
-            archived=archived,
-        ):
-            dialog: Dialog = d
-            if dialog.id in active.skip_ids:
-                continue
-            if len(result) >= limit or scanned >= max_scan:
-                has_more = True
-                break
+        # Walk folder 0 (main) and folder 1 (archive) explicitly when archived=None:
+        # Telegram's folder_id=None pagination can terminate early on accounts with archived chats.
+        while True:
+            pinned_seen: set[int] = set(active.skip_ids) if not active.ignore_pinned else set()
+            seen_from_start: set[int] = set(active.skip_ids) if active.offset_date is None else set()
+            boundary_date: datetime | None = active.offset_date if active.ignore_pinned else None
+            boundary_ids: set[int] = set(active.skip_ids) if active.ignore_pinned else set()
+            last_dialog: Dialog | None = None
+            hit_budget = False
+            remaining_scan = max_scan - scanned
 
-            scanned += 1
-            last_dialog = dialog
-            if active.offset_date is None:
-                seen_from_start.add(dialog.id)
-            if dialog.pinned:
-                pinned_seen.add(dialog.id)
-            else:
-                if dialog.date != boundary_date:
-                    boundary_date = dialog.date
-                    boundary_ids = set()
-                boundary_ids.add(dialog.id)
+            async for d in self._client.iter_dialogs(
+                limit=remaining_scan + len(active.skip_ids) + 1,
+                offset_date=active.offset_date,
+                offset_id=active.offset_id,
+                offset_peer=active.offset_peer,
+                ignore_pinned=active.ignore_pinned,
+                ignore_migrated=True,
+                archived=active.stage_archived,
+            ):
+                dialog: Dialog = d
+                if dialog.id in active.skip_ids:
+                    continue
+                if len(result) >= limit or scanned >= max_scan:
+                    hit_budget = True
+                    break
 
-            if not self._s.policy.can_read(_resolved(dialog.entity)):
-                continue
+                scanned += 1
+                last_dialog = dialog
+                if active.offset_date is None:
+                    seen_from_start.add(dialog.id)
+                if dialog.pinned:
+                    pinned_seen.add(dialog.id)
+                else:
+                    if dialog.date != boundary_date:
+                        boundary_date = dialog.date
+                        boundary_ids = set()
+                    boundary_ids.add(dialog.id)
 
-            kind = _chat_type(dialog.entity)
-            if allowed_types is not None and kind not in allowed_types:
-                continue
-
-            is_creator = bool(getattr(dialog.entity, "creator", False))
-            if creator_only and not is_creator:
-                continue
-
-            username: str | None = getattr(dialog.entity, "username", None)
-            if search_norm is not None:
-                name_match = search_norm in (dialog.name or "").lower()
-                user_match = username is not None and search_norm in username.lower()
-                if not name_match and not user_match:
+                is_arch = _is_archived(dialog)
+                if is_arch != active.stage_archived:
                     continue
 
-            result.append(
-                ChatInfo(
-                    id=dialog.id,
-                    name=dialog.name,
-                    username=username,
-                    unread=dialog.unread_count,
-                    type=kind,
-                    is_creator=is_creator,
-                    is_admin=bool(getattr(dialog.entity, "admin_rights", None)),
-                    archived=bool(dialog.archived),
-                )
-            )
+                if not self._s.policy.can_read(_resolved(dialog.entity)):
+                    continue
 
-        next_cursor: str | None = None
-        if has_more and last_dialog is not None:
-            if last_dialog.pinned:
-                next_state = _DialogCursor(
+                kind = _chat_type(dialog.entity)
+                if allowed_types is not None and kind not in allowed_types:
+                    continue
+
+                is_creator = bool(getattr(dialog.entity, "creator", False))
+                if creator_only and not is_creator:
+                    continue
+
+                username: str | None = getattr(dialog.entity, "username", None)
+                if search_norm is not None:
+                    name_match = search_norm in (dialog.name or "").lower()
+                    user_match = username is not None and search_norm in username.lower()
+                    if not name_match and not user_match:
+                        continue
+
+                result.append(
+                    ChatInfo(
+                        id=dialog.id,
+                        name=dialog.name,
+                        username=username,
+                        unread=dialog.unread_count,
+                        type=kind,
+                        is_creator=is_creator,
+                        is_admin=bool(getattr(dialog.entity, "admin_rights", None)),
+                        archived=is_arch,
+                    )
+                )
+
+            if hit_budget and last_dialog is not None:
+                if last_dialog.pinned:
+                    next_state = _DialogCursor(
+                        offset_date=None,
+                        offset_id=0,
+                        offset_peer=InputPeerEmpty(),
+                        ignore_pinned=False,
+                        skip_ids=frozenset(pinned_seen),
+                        archived=archived,
+                        stage_archived=active.stage_archived,
+                    )
+                elif last_dialog.date is None:
+                    next_state = _DialogCursor(
+                        offset_date=None,
+                        offset_id=0,
+                        offset_peer=InputPeerEmpty(),
+                        ignore_pinned=True,
+                        skip_ids=frozenset(seen_from_start),
+                        archived=archived,
+                        stage_archived=active.stage_archived,
+                    )
+                else:
+                    offset_id = int(last_dialog.message.id) if last_dialog.message is not None else 0
+                    next_state = _DialogCursor(
+                        offset_date=last_dialog.date,
+                        offset_id=offset_id,
+                        offset_peer=last_dialog.input_entity,
+                        ignore_pinned=True,
+                        skip_ids=frozenset(boundary_ids),
+                        archived=archived,
+                        stage_archived=active.stage_archived,
+                    )
+                break
+
+            if archived is None and not active.stage_archived:
+                stage_two = _DialogCursor(
                     offset_date=None,
                     offset_id=0,
                     offset_peer=InputPeerEmpty(),
                     ignore_pinned=False,
-                    skip_ids=frozenset(pinned_seen),
-                    archived=archived,
+                    skip_ids=frozenset(),
+                    archived=None,
+                    stage_archived=True,
                 )
-            elif last_dialog.date is None:
-                next_state = _DialogCursor(
-                    offset_date=None,
-                    offset_id=0,
-                    offset_peer=InputPeerEmpty(),
-                    ignore_pinned=True,
-                    skip_ids=frozenset(seen_from_start),
-                    archived=archived,
-                )
-            else:
-                offset_id = int(last_dialog.message.id) if last_dialog.message is not None else 0
-                next_state = _DialogCursor(
-                    offset_date=last_dialog.date,
-                    offset_id=offset_id,
-                    offset_peer=last_dialog.input_entity,
-                    ignore_pinned=True,
-                    skip_ids=frozenset(boundary_ids),
-                    archived=archived,
-                )
-            next_cursor = self._save_cursor(next_state)
+                if len(result) >= limit or scanned >= max_scan:
+                    next_state = stage_two
+                    break
+                active = stage_two
+                continue
 
+            break
+
+        has_more = next_state is not None
+        next_cursor = self._save_cursor(next_state) if next_state is not None else None
         return ChatPage(chats=result, has_more=has_more, next_cursor=next_cursor)
 
     async def read_messages(self, chat: str | int, limit: int, search: str | None = None) -> list[MessageInfo]:

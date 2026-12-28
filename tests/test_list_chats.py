@@ -3,6 +3,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -32,6 +33,7 @@ class FakeDialog:
         unread: int = 0,
         pinned: bool = False,
         archived: bool = False,
+        folder_id: int | None = None,
         date: datetime | None = None,
         message_id: int = 1,
     ) -> None:
@@ -40,7 +42,10 @@ class FakeDialog:
         self.id = dialog_id
         self.unread_count = unread
         self.pinned = pinned
-        self.archived = archived
+        resolved_folder = folder_id if folder_id is not None else (1 if archived else None)
+        self.dialog = SimpleNamespace(folder_id=resolved_folder)
+        # Mirror Telethon's buggy Dialog.archived (`folder_id is not None`).
+        self.archived = resolved_folder is not None
         self.date = date
         self.message: FakeMessage | None = FakeMessage(message_id) if date is not None else None
         self.input_entity = ("input_peer", dialog_id)
@@ -117,7 +122,11 @@ class FakeTelethonClient:
 
         async def _gen() -> AsyncIterator[FakeDialog]:
             for d in self._dialogs:
-                if archived is not None and d.archived != archived:
+                is_arch = d.dialog.folder_id == 1
+                # Mirror Telegram returning pinned main-folder dialogs inside folder_id=1 queries.
+                if archived is True and not is_arch and not d.pinned:
+                    continue
+                if archived is False and is_arch:
                     continue
                 if ignore_pinned and d.pinned:
                     continue
@@ -180,8 +189,8 @@ def test_list_chats_returns_types_and_flags(monkeypatch: pytest.MonkeyPatch, tmp
         ("user", False, False, False),
         ("bot", False, False, False),
         ("group", True, False, False),
-        ("channel", False, True, True),
         ("supergroup", True, True, False),
+        ("channel", False, True, True),
     ]
 
 
@@ -325,7 +334,13 @@ def test_list_chats_policy_and_opaque_cursor_do_not_leak_denied(
 
         page2 = await tg.list_chats(10, cursor=page1.next_cursor)
         assert [c.name for c in page2.chats] == ["Alice"]
-        assert not page2.has_more
+        # Budget (max_scan_dialogs=1) is exhausted before scanning folder 1 (archive).
+        assert page2.has_more is True
+        assert page2.next_cursor is not None
+
+        page3 = await tg.list_chats(10, cursor=page2.next_cursor)
+        assert page3.chats == []
+        assert not page3.has_more
 
     asyncio.run(_run())
 
@@ -366,6 +381,108 @@ def test_list_chats_archived_filter(monkeypatch: pytest.MonkeyPatch, tmp_path: P
         assert fake.calls[-1]["archived"] is False
 
     asyncio.run(_run())
+
+
+def test_list_chats_archived_none_walks_both_folders_without_duplicates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dialogs = [
+        FakeDialog(_user(1), name="Pinned Main", dialog_id=1, pinned=True, folder_id=None, date=BASE_TIME),
+        FakeDialog(_user(2), name="Explicit Folder 0", dialog_id=2, folder_id=0, date=BASE_TIME - timedelta(minutes=1)),
+        FakeDialog(_user(3), name="Archived One", dialog_id=3, folder_id=1, date=BASE_TIME - timedelta(minutes=2)),
+        FakeDialog(_user(4), name="Archived Two", dialog_id=4, folder_id=1, date=BASE_TIME - timedelta(minutes=3)),
+    ]
+    tg, fake = _make_tg(monkeypatch, tmp_path, dialogs)
+
+    async def _run() -> None:
+        # Both phases run in a single call when limit allows, never passing archived=None to Telethon.
+        all_page = await tg.list_chats(10)
+        assert [(c.name, c.archived) for c in all_page.chats] == [
+            ("Pinned Main", False),
+            ("Explicit Folder 0", False),
+            ("Archived One", True),
+            ("Archived Two", True),
+        ]
+        assert not all_page.has_more
+        assert [c["archived"] for c in fake.calls] == [False, True]
+
+        # archived=True excludes pinned main-folder dialogs returned by Telegram in folder_id=1.
+        arch_page = await tg.list_chats(10, archived=True)
+        assert [(c.name, c.archived) for c in arch_page.chats] == [
+            ("Archived One", True),
+            ("Archived Two", True),
+        ]
+
+        # archived=False reports folder_id == 0 dialogs as archived=False.
+        main_page = await tg.list_chats(10, archived=False)
+        assert [(c.name, c.archived) for c in main_page.chats] == [
+            ("Pinned Main", False),
+            ("Explicit Folder 0", False),
+        ]
+
+    asyncio.run(_run())
+
+
+def test_list_chats_archived_none_cursor_boundary_handoff(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    dialogs = [
+        FakeDialog(_user(1), name="Main 1", dialog_id=1, folder_id=0, date=BASE_TIME),
+        FakeDialog(_user(2), name="Main 2", dialog_id=2, folder_id=None, date=BASE_TIME - timedelta(minutes=1)),
+        FakeDialog(_user(3), name="Arch 1", dialog_id=3, folder_id=1, date=BASE_TIME - timedelta(minutes=2)),
+    ]
+    tg, _ = _make_tg(monkeypatch, tmp_path, dialogs)
+
+    async def _run() -> None:
+        page1 = await tg.list_chats(2)
+        assert [c.name for c in page1.chats] == ["Main 1", "Main 2"]
+        assert page1.has_more is True
+        assert page1.next_cursor is not None
+
+        with pytest.raises(ValueError, match="archived filter"):
+            await tg.list_chats(2, cursor=page1.next_cursor, archived=True)
+
+        page2 = await tg.list_chats(2, cursor=page1.next_cursor)
+        assert [(c.name, c.archived) for c in page2.chats] == [("Arch 1", True)]
+        assert page2.has_more is False
+        assert page2.next_cursor is None
+
+    asyncio.run(_run())
+
+
+def test_list_chats_archived_none_scan_budget_shared_across_folders(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dialogs = [
+        FakeDialog(_user(1), name="Main 1", dialog_id=1, folder_id=0, date=BASE_TIME),
+        FakeDialog(_user(2), name="Main 2", dialog_id=2, folder_id=0, date=BASE_TIME - timedelta(minutes=1)),
+        FakeDialog(_user(3), name="Arch 1", dialog_id=3, folder_id=1, date=BASE_TIME - timedelta(minutes=2)),
+    ]
+    tg, _ = _make_tg(monkeypatch, tmp_path, dialogs, max_scan_dialogs=2)
+
+    async def _run() -> None:
+        page1 = await tg.list_chats(10)
+        assert [c.name for c in page1.chats] == ["Main 1", "Main 2"]
+        assert page1.has_more is True
+        assert page1.next_cursor is not None
+
+        page2 = await tg.list_chats(10, cursor=page1.next_cursor)
+        assert [(c.name, c.archived) for c in page2.chats] == [("Arch 1", True)]
+        assert page2.has_more is False
+
+    asyncio.run(_run())
+
+
+def test_is_archived_falls_back_when_raw_dialog_missing() -> None:
+    from telegrom_mcp.client import _is_archived
+
+    no_raw_true: Any = SimpleNamespace(dialog=None, archived=True)
+    no_raw_false: Any = SimpleNamespace(dialog=None, archived=False)
+    folder_zero: Any = SimpleNamespace(dialog=SimpleNamespace(folder_id=0), archived=True)
+    folder_one: Any = SimpleNamespace(dialog=SimpleNamespace(folder_id=1), archived=False)
+
+    assert _is_archived(no_raw_true) is True
+    assert _is_archived(no_raw_false) is False
+    assert _is_archived(folder_zero) is False
+    assert _is_archived(folder_one) is True
 
 
 def test_server_list_chats_returns_page_dict_and_maps_value_error(
